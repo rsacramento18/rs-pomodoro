@@ -1,160 +1,235 @@
 use std::{
-    env, fmt,
-    num::ParseIntError,
-    sync::{Arc, mpsc::channel},
-    thread::{self, current, sleep},
+    fs::File,
+    io::{BufRead, BufReader, ErrorKind, Write},
+    os::unix::net::{UnixListener, UnixStream},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::Duration,
 };
 
-use crossterm::{
-    event::{Event, KeyCode, poll, read},
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode},
-};
-
-#[derive(Debug)]
-enum ArgError {
-    NoSuficientArgs(usize),
-    WorkMinutesNotFound(ParseIntError),
-    BreakMinutesNotFound(ParseIntError),
+use clap::{Parser, Subcommand};
+use daemonize::Daemonize;
+use serde::{Deserialize, Serialize};
+#[derive(Subcommand, Debug, Serialize, Deserialize)]
+enum Commands {
+    Daemon,
+    Start { work_time: u64, break_time: u64 },
+    Pause,
+    Skip,
+    Stop,
+    Status,
 }
 
-impl fmt::Display for ArgError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ArgError::NoSuficientArgs(x) => write!(f, "expected  2 arguments got {x}"),
-            ArgError::WorkMinutesNotFound(e) => write!(f, "work minutes not found {e}"),
-            ArgError::BreakMinutesNotFound(e) => write!(f, "break minutes not found {e}"),
-        }
-    }
+#[derive(Parser, Debug)]
+#[command(name = "rspom")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
 }
 
-struct PomodoroSession {
-    session_id: u64,
+struct TimerState {
+    running: bool,
+    paused: bool,
+    remaining_secs: u64,
+    current_split: String,
     work_time: u64,
     break_time: u64,
 }
 
-fn main() -> Result<(), ArgError> {
-    enable_raw_mode().unwrap();
-    let mut session_counter = 0;
-    let args: Vec<String> = env::args().collect();
+fn main() {
+    let cli = Cli::parse();
 
-    if args.len() < 3 {
-        return Err(ArgError::NoSuficientArgs(args.len()));
+    match cli.command {
+        Commands::Daemon => start_daemon(),
+        other_command => send_to_daemon(&other_command),
     }
-
-    let work_break_seconds: (u64, u64) = (
-        args[1]
-            .parse::<u64>()
-            .map_err(ArgError::WorkMinutesNotFound)?,
-        args[2]
-            .parse::<u64>()
-            .map_err(ArgError::BreakMinutesNotFound)?,
-    );
-
-    let mut sessions: Vec<PomodoroSession> = Vec::new();
-
-    session_counter += 1;
-    sessions.push(PomodoroSession {
-        session_id: session_counter,
-        work_time: work_break_seconds.0,
-        break_time: work_break_seconds.1,
-    });
-
-    let (sender, receiver) = channel();
-    let keep_alive = Arc::new(());
-    let keep_alive_clone = Arc::clone(&keep_alive);
-
-    let handle = thread::spawn(move || {
-        execute!(std::io::stdout()).unwrap();
-
-        while Arc::strong_count(&keep_alive_clone) > 1 {
-            if poll(Duration::from_millis(100)).unwrap_or(false) {
-                let _ = match read().unwrap() {
-                    Event::Key(event) => sender.send(event.code),
-                    _ => Ok(()),
-                };
-            }
-        }
-    });
-
-    println!("");
-
-    for session in sessions {
-        let mut work_time = session.work_time;
-        let mut break_time = session.break_time;
-        let mut paused = false;
-
-        while work_time > 0 {
-            match receiver.try_recv() {
-                Ok(key) => match key {
-                    KeyCode::Char('p') => toggle_pause(&mut paused),
-                    KeyCode::Char('q') => {
-                        disable_raw_mode().unwrap();
-                        println!("Exiting...");
-                        break;
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-            avance_time(paused, &mut work_time, session.session_id, session.work_time, "Work".to_string());
-        }
-        println!();
-
-        while break_time > 0 {
-            match receiver.try_recv() {
-                Ok(key) => match key {
-                    KeyCode::Char('p') => toggle_pause(&mut paused),
-                    KeyCode::Char('q') => {
-                        disable_raw_mode().unwrap();
-                        println!("Exiting...");
-                        break;
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-            avance_time(paused, &mut break_time, session.session_id, session.break_time, "Break".to_string());
-        }
-        disable_raw_mode().unwrap();
-        println!("--- Session Complete! ---");
-        println!(
-            "Work: {}s | Break {}s | Total: {}s",
-            session.work_time,
-            session.break_time,
-            session.work_time + session.break_time
-        );
-    }
-    drop(keep_alive);
-    handle.join().unwrap();
-
-    Ok(())
 }
 
-fn toggle_pause(paused: &mut bool) {
-    *paused = !*paused;
-    if *paused == true {
-        println!("\r[PAUSED]  p=resume q=quit s=skip\r");
+fn start_daemon() {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let timer_state = Arc::new(Mutex::new(TimerState {
+        running: false,
+        paused: false,
+        remaining_secs: 0,
+        current_split: "work".to_string(),
+        work_time: 0,
+        break_time: 0,
+    }));
+
+    let s = shutdown.clone();
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, s).unwrap();
+
+    let stdout = File::create("/tmp/rspom.out").expect("Failed to create /tmp/rspom.out");
+    let stderr = File::create("/tmp/rspom.err").expect("Failed to create /tmp/rspom.err");
+    let listener = Daemonize::new()
+        .pid_file("/tmp/rspom.pid")
+        .working_directory("/tmp")
+        .stdout(stdout)
+        .stderr(stderr)
+        .privileged_action(|| {
+            let _ = std::fs::remove_file("/tmp/rspom.sock");
+            UnixListener::bind("/tmp/rspom.sock").unwrap()
+        })
+        .start()
+        .unwrap();
+
+    listener.set_nonblocking(true).unwrap();
+
+    let t_state = timer_state.clone();
+    let t_shutdown = shutdown.clone();
+    thread::spawn(move || {
+        timer_loop(t_state, t_shutdown);
+    });
+
+    // --- Main loop ---
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file("/tmp/rspom.sock");
+            break;
+        }
+
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                handle_client(&mut stream, &timer_state, &shutdown);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => eprintln!("accept error: {}", e),
+        }
+    }
+}
+
+fn send_to_daemon(command: &Commands) {
+    let mut stream = UnixStream::connect(Path::new("/tmp/rspom.sock"))
+        .expect("daemon not running? connect to /tmp/rspom.sock failed");
+
+    let request = serde_json::to_string(command).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.write_all(b"\n").unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+
+    let mut reader = BufReader::new(&stream);
+    let mut response = String::new();
+    reader.read_line(&mut response).unwrap();
+
+    println!("{}", response.trim());
+}
+
+fn handle_client(
+    stream: &mut UnixStream,
+    state: &Arc<Mutex<TimerState>>,
+    shutdown: &Arc<AtomicBool>,
+) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+
+    reader.read_line(&mut line).unwrap();
+
+    let cmd: Commands = match serde_json::from_str(&line.trim()) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ =
+                stream.write_all(format!(r#"{{"status":"error","message":"{}"}}"#, e).as_bytes());
+            return;
+        }
+    };
+
+    let response = match cmd {
+        Commands::Start {
+            work_time,
+            break_time,
+        } => {
+            let mut s = state.lock().expect("timer state poisoned");
+            s.running = true;
+            s.work_time = work_time;
+            s.break_time = break_time;
+            s.remaining_secs = work_time;
+            s.current_split = "work".to_string();
+            r#"{"status":"ok","message":"Timer started"}"#.to_string()
+        }
+        Commands::Pause => {
+            let mut s = state.lock().expect("timer state poisoned");
+            s.paused = !s.paused;
+            format!(
+                r#"{{"status":"ok","message":"{}"}}"#,
+                if s.paused { "Paused" } else { "Resumed" }
+            )
+        }
+        Commands::Status => {
+            let s = state.lock().expect("timer state poisoned");
+            format!(
+                r#"{{"status":"ok","state":"{}","remaining_secs":{}}}"#,
+                if s.paused { "paused" } else { "running" },
+                s.remaining_secs
+            )
+        }
+        Commands::Stop => {
+            shutdown.store(true, Ordering::Relaxed);
+            r#"{"status":"ok","message":"Shutting down"}"#.to_string()
+        }
+        _ => r#"{"status":"error","message":"unknown command"}"#.to_string(),
+    };
+
+    stream.write_all(response.as_bytes()).unwrap();
+    stream.write_all(b"\n").unwrap();
+}
+
+fn timer_loop(state: Arc<Mutex<TimerState>>, shutdown: Arc<AtomicBool>) {
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let s = state.lock().expect("timer state poisoned");
+        if s.running && !s.paused && s.remaining_secs > 0 {
+            drop(s);
+            thread::sleep(Duration::from_secs(1));
+            let mut s = state.lock().expect("timer state poisoned");
+            s.remaining_secs -= 1;
+            let total_seconds = get_total_seconds(&s.current_split, s.work_time, s.break_time);
+
+            println!(
+                "{} [{}] {}",
+                s.current_split,
+                create_graph(s.remaining_secs, total_seconds),
+                format_mm_ss(s.remaining_secs)
+            );
+
+            if s.remaining_secs == 0 && s.current_split == "work" {
+                s.current_split = String::from("break");
+                s.remaining_secs = s.break_time;
+            }
+
+            if s.current_split == "break" && s.remaining_secs == 0 {
+                s.running = false;
+                println!("--- Session Complete! ---");
+                println!(
+                    "Work: {}s | Break {}s | Total: {}s",
+                    s.work_time,
+                    s.break_time,
+                    s.work_time + s.break_time
+                );
+            }
+        } else {
+            drop(s);
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn get_total_seconds(current_split: &String, work_time: u64, break_time: u64) -> u64 {
+    if current_split == "work" {
+        work_time
     } else {
-        println!("");
+        break_time
     }
 }
 
-fn avance_time(paused: bool, current_seconds: &mut u64, session_id: u64, total_seconds: u64, label: String) {
-    if paused != true {
-        sleep(Duration::from_secs(1));
-        *current_seconds -= 1;
-        println!(
-            "\r\x1b[1A{} #{} [{}] {}\r",
-            label,
-            session_id,
-            create_graph(*current_seconds, total_seconds),
-            format_mm_ss(*current_seconds)
-        );
-    }
-}
 fn create_graph(current_seconds: u64, total_seconds: u64) -> String {
     const TOTAL_PROGRESS: u64 = 10;
 
